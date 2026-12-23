@@ -1,0 +1,13 @@
+<Project>
+  <PropertyGroup>
+    <!-- The .NET compiled into the program. An older SDK would bring its own,
+         with known vulnerabilities (10.0.13: GHSA-p3jp-9v83-76w9). Remove once
+         the SDKs in use bring this version or a later one. -->
+    <PatchedRuntimeVersion>10.0.16</PatchedRuntimeVersion>
+  </PropertyGroup>
+
+  <ItemGroup Condition="$([MSBuild]::VersionLessThan('$(BundledNETCoreAppPackageVersion)', '$(PatchedRuntimeVersion)'))">
+    <KnownILCompilerPack Update="Microsoft.DotNet.ILCompiler" ILCompilerPackVersion="$(PatchedRuntimeVersion)" />
+    <KnownRuntimePack Update="Microsoft.NETCore.App" LatestRuntimeFrameworkVersion="$(PatchedRuntimeVersion)" />
+  </ItemGroup>
+</Project>

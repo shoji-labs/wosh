@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/Wosh/Wosh.csproj" />
+  <Project Path="tests/Wosh.Tests/Wosh.Tests.csproj" />
+</Solution>
