@@ -26,7 +26,7 @@ public sealed class HostedShell : IDisposable
             Columns = size.Columns,
             Rows = size.Rows,
             WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            Environment = new Dictionary<string, string?> { ["TERM"] = "xterm-256color" },
+            Environment = ShellEnvironment(),
         });
         _reading = Task.Factory.StartNew(ReadOutput, TaskCreationOptions.LongRunning);
         _exit = _console.WaitForExitAsync();
@@ -77,6 +77,13 @@ public sealed class HostedShell : IDisposable
     {
         _console.Dispose();
         _reading.Wait(TimeSpan.FromSeconds(1));
+    }
+
+    private static Dictionary<string, string?> ShellEnvironment()
+    {
+        var changes = OperatingSystem.IsWindows() ? new Dictionary<string, string?>(Windows.LoginEnvironment.Changes()) : [];
+        changes["TERM"] = "xterm-256color";
+        return changes;
     }
 
     private void ReadOutput()
