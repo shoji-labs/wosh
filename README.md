@@ -15,8 +15,9 @@ only checked by CI.
 2. Put `mosh-server.exe` from the
    [releases](https://github.com/shoji-labs/wosh/releases) in a folder on
    your PATH.
-3. Allow inbound UDP 60000-61000 to `mosh-server.exe` in the firewall, from
-   the networks you connect from.
+3. Run `mosh-server setup` as administrator. It allows inbound UDP 60000-61000
+   to `mosh-server.exe` on private networks, and says what else is missing.
+   Without it Windows can block the server without asking, and the client hangs.
 4. Some phone clients start the server through `sh`. For those, put Git for
    Windows' `bin` folder on PATH too.
 
