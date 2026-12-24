@@ -15,15 +15,19 @@ internal static class LoginEnvironment
     /// <summary>The changes that give a program the environment of a new login; null removes a variable.</summary>
     public static IEnumerable<KeyValuePair<string, string?>> Changes()
     {
-        string?[] paths =
-        [
-            Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine),
-            Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User),
-        ];
-        yield return new("PATH", string.Join(Path.PathSeparator, paths.Where(path => !string.IsNullOrEmpty(path)).Select(path => path!.TrimEnd(Path.PathSeparator))));
+        yield return new("PATH", string.Join(Path.PathSeparator, Folders()));
         foreach (var variable in ShellVariables)
         {
             yield return new(variable, null);
         }
     }
+
+    /// <summary>The program a new login runs by this file name, or null.</summary>
+    public static string? Find(string fileName) =>
+        Folders().Select(folder => Path.Combine(folder, fileName)).FirstOrDefault(File.Exists);
+
+    private static IEnumerable<string> Folders() =>
+        new[] { EnvironmentVariableTarget.Machine, EnvironmentVariableTarget.User }
+            .Select(target => Environment.GetEnvironmentVariable("PATH", target) ?? string.Empty)
+            .SelectMany(path => path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries));
 }

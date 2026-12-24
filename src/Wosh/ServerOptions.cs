@@ -8,7 +8,7 @@ namespace Wosh;
 /// </summary>
 public sealed record ServerOptions
 {
-    public const string Usage = "Usage: mosh-server new [-s] [-i ADDRESS] [-p PORT[:PORT2]] [-c COLORS] [-l NAME=VALUE] [-- COMMAND...]";
+    public const string Usage = "Usage: mosh-server new [-s] [-i ADDRESS] [-p PORT[:PORT2]] [-c COLORS] [-l NAME=VALUE] [-- COMMAND...]\n       mosh-server setup";
 
     /// <summary>The hidden option naming the pipe on which the detached server tells its port and key.</summary>
     public const string AnnounceOption = "--announce";

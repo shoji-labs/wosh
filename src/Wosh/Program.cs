@@ -2,6 +2,11 @@ using System.IO.Pipes;
 using Wosh;
 using Wosh.Protocol;
 
+if (args is ["setup"])
+{
+    return SetUp();
+}
+
 var options = ServerOptions.Parse(args, Environment.GetEnvironmentVariable("SSH_CONNECTION"));
 if (options is null)
 {
@@ -10,6 +15,17 @@ if (options is null)
 }
 
 return options.AnnouncePipe is { } pipe ? Serve(options, pipe) : StartDetached(args);
+
+static int SetUp()
+{
+    if (OperatingSystem.IsWindows())
+    {
+        return Wosh.Windows.ServerSetup.Run();
+    }
+
+    Console.Error.WriteLine("mosh-server: setup is for Windows only.");
+    return 1;
+}
 
 // What SSH runs: starts the server on its own, says where it is, and leaves.
 static int StartDetached(string[] arguments)
