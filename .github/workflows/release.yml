@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  release-please:
+    name: Release PR / tag
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      # The release PR is merged by hand: each release opens a winget pull
+      # request, so one per merged change would flood winget.
+      # Without RELEASE_PLEASE_TOKEN the release PR works but gets no CI run,
+      # because GitHub starts no workflow from an event made with GITHUB_TOKEN.
+      - uses: googleapis/release-please-action@v4
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+  build:
+    name: Build release artifact (${{ matrix.arch }})
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build
+        run: dotnet publish src/Wosh/Wosh.csproj --configuration Release --runtime win-${{ matrix.arch }} --output publish
+
+      - name: Start it
+        run: ./tools/Test-Server.ps1 -Directory publish
+
+      # winget-releaser reads the architecture from the zip's name.
+      - name: Package and attach to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          VERSION: ${{ needs.release-please.outputs.version }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = "wosh-$env:VERSION-${{ matrix.arch }}.zip"
+          Compress-Archive -Path publish/mosh-server.exe, README.md, LICENSE, THIRD-PARTY-NOTICES.md -DestinationPath $zip
+          gh release upload $env:TAG $zip --clobber
+
+  # The release is a draft until both zips are attached.
+  publish:
+    name: Publish the release
+    needs: [release-please, build]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: gh release edit $env:TAG --repo $env:GITHUB_REPOSITORY --draft=false --latest
+
+  winget:
+    name: Publish to winget
+    needs: [release-please, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for a token
+        id: gate
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if ($env:WINGET_TOKEN) { 'ready=true' >> $env:GITHUB_OUTPUT }
+          else { '::notice::WINGET_TOKEN is not set; skipping the winget submission.' }
+
+      # It only updates a package: the first version is submitted by hand
+      # with wingetcreate. The token must be a classic one with public_repo.
+      - name: Open the winget pull request
+        if: steps.gate.outputs.ready == 'true'
+        uses: vedantmgoyal9/winget-releaser@main
+        with:
+          identifier: ShojiLabs.mosh
+          version: ${{ needs.release-please.outputs.version }}
+          release-tag: ${{ needs.release-please.outputs.tag_name }}
+          installers-regex: '\.zip$'
+          fork-user: ${{ vars.WINGET_FORK_USER }}
+          token: ${{ secrets.WINGET_TOKEN }}
