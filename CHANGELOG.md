@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/shoji-labs/wosh/compare/v0.1.0...v0.2.0) (2026-12-24)
+
+
+### Features
+
+* add mosh-server setup, which opens the firewall and checks the rest ([#3](https://github.com/shoji-labs/wosh/issues/3)) ([5344056](https://github.com/shoji-labs/wosh/commit/5344056574aac218bec4e17d08eb17afb843af92))
+
 ## 0.1.0 (2026-12-24)
 
 
