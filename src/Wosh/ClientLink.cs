@@ -9,7 +9,7 @@ namespace Wosh;
 /// The UDP path to the client. The client is wherever its newest genuine
 /// packet came from, which is all that roaming is.
 /// </summary>
-public sealed class ClientLink : IDisposable
+internal sealed class ClientLink : IDisposable
 {
     private const ushort NoTimestamp = ushort.MaxValue;
     private const int LargestDatagram = 65535;
@@ -26,7 +26,10 @@ public sealed class ClientLink : IDisposable
     private readonly Socket _socket;
     private readonly PacketSeal _seal;
     private readonly FragmentAssembly _assembly = new();
+    private readonly FragmentSplitter _splitter = new();
     private readonly byte[] _buffer = new byte[LargestDatagram];
+    private SocketAddress _sender; // of the packet just received
+    private SocketAddress _client;
     private ulong _nextExpected;
     private ulong _nextInstructionId;
     private (ushort Timestamp, long At)? _toReply;
@@ -35,12 +38,14 @@ public sealed class ClientLink : IDisposable
     {
         _socket = socket;
         _seal = seal;
+        _sender = new SocketAddress(socket.AddressFamily);
+        _client = new SocketAddress(socket.AddressFamily);
     }
 
     public int Port => ((IPEndPoint)_socket.LocalEndPoint!).Port;
 
-    /// <summary>Where the client is; null until it has been heard.</summary>
-    public EndPoint? Client { get; private set; }
+    /// <summary>Whether the client has been heard, and so where it is is known.</summary>
+    public bool HasClient { get; private set; }
 
     /// <summary>When the client was last heard (<see cref="Stopwatch.GetTimestamp"/>).</summary>
     public long LastHeard { get; private set; } = Stopwatch.GetTimestamp();
@@ -75,40 +80,41 @@ public sealed class ClientLink : IDisposable
         return null;
     }
 
-    /// <summary>The next whole instruction from the client, waiting at most <paramref name="wait"/>; null when there is none.</summary>
-    public Instruction? Receive(TimeSpan wait)
+    /// <summary>The next whole instruction from the client, waiting at most <paramref name="wait"/>; false when there is none. It is valid until the next call.</summary>
+    public bool Receive(TimeSpan wait, out Instruction instruction)
     {
         while (_socket.Poll(wait, SelectMode.SelectRead))
         {
-            EndPoint sender = new IPEndPoint(_socket.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
-            var length = _socket.ReceiveFrom(_buffer, ref sender);
-            if (_seal.Open(_buffer.AsSpan(0, length)) is { } packet)
+            var length = _socket.ReceiveFrom(_buffer, SocketFlags.None, _sender);
+            if (_seal.TryOpen(_buffer.AsSpan(0, length), out var packet))
             {
-                Heard(packet, sender);
-                if (_assembly.Add(packet.Payload) is { } bytes && Instruction.Parse(bytes) is { } instruction)
+                Heard(packet);
+                if (_assembly.Add(packet.Payload, out var bytes) && Instruction.TryParse(bytes, out instruction))
                 {
-                    return instruction;
+                    return true;
                 }
             }
 
             wait = TimeSpan.Zero;
         }
 
-        return null;
+        instruction = default;
+        return false;
     }
 
-    public void Send(Instruction instruction)
+    public void Send(in Instruction instruction)
     {
-        if (Client is not { } client)
+        if (!HasClient)
         {
             return;
         }
 
-        foreach (var fragment in Fragments.Split(_nextInstructionId++, instruction.ToBytes()))
+        _splitter.Start(_nextInstructionId++, instruction);
+        while (_splitter.Next(out var fragment))
         {
             try
             {
-                _socket.SendTo(_seal.Seal(Now(), TakeReply(), fragment), client);
+                _socket.SendTo(_seal.Seal(Now(), TakeReply(), fragment), SocketFlags.None, _client);
             }
             catch (SocketException error)
             {
@@ -122,7 +128,7 @@ public sealed class ClientLink : IDisposable
 
     // Only a packet newer than every other may move the client: a recorded
     // one sent again from elsewhere must not.
-    private void Heard(Packet packet, EndPoint sender)
+    private void Heard(Packet packet)
     {
         if (packet.Sequence < _nextExpected)
         {
@@ -131,10 +137,11 @@ public sealed class ClientLink : IDisposable
 
         _nextExpected = packet.Sequence + 1;
         LastHeard = Stopwatch.GetTimestamp();
-        if (!sender.Equals(Client))
+        if (!HasClient || !_sender.Equals(_client))
         {
-            SessionLog.Write($"client is at {sender}");
-            Client = sender;
+            // Swapped: the old address is written over by the next packet.
+            (_client, _sender, HasClient) = (_sender, _client, true);
+            SessionLog.Write($"client is at {_socket.LocalEndPoint!.Create(_client)}");
         }
 
         if (packet.Timestamp != NoTimestamp)

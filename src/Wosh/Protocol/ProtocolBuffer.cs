@@ -1,33 +1,50 @@
 namespace Wosh.Protocol;
 
-/// <summary>Writes a protocol-buffers message: numbers as varints, the rest length-prefixed.</summary>
-internal sealed class ProtocolBufferWriter
+/// <summary>Writes protocol-buffers fields: numbers as varints, the rest length-prefixed.</summary>
+internal static class ProtocolBufferWriter
 {
-    private readonly List<byte> _bytes = [];
-
-    public byte[] ToArray() => _bytes.ToArray();
-
-    public void Number(int field, ulong value)
+    public static void Number(ReusableBuffer output, int field, ulong value)
     {
-        Varint((ulong)field << 3);
-        Varint(value);
+        Varint(output, (ulong)field << 3);
+        Varint(output, value);
     }
 
-    public void Bytes(int field, ReadOnlySpan<byte> value)
+    public static void Bytes(ReusableBuffer output, int field, ReadOnlySpan<byte> value)
     {
-        Varint(((ulong)field << 3) | ProtocolBufferReader.LengthPrefixed);
-        Varint((ulong)value.Length);
-        _bytes.AddRange(value);
+        Header(output, field, value.Length);
+        output.Add(value);
     }
 
-    private void Varint(ulong value)
+    /// <summary>Starts a field of <paramref name="length"/> bytes, which the caller writes next.</summary>
+    public static void Header(ReusableBuffer output, int field, int length)
+    {
+        Varint(output, ((ulong)field << 3) | ProtocolBufferReader.LengthPrefixed);
+        Varint(output, (ulong)length);
+    }
+
+    public static int NumberSize(int field, ulong value) => VarintSize((ulong)field << 3) + VarintSize(value);
+
+    public static int BytesSize(int field, int length) => VarintSize((ulong)field << 3) + VarintSize((ulong)length) + length;
+
+    private static int VarintSize(ulong value)
+    {
+        var size = 1;
+        for (; value >= 0x80; value >>= 7)
+        {
+            size++;
+        }
+
+        return size;
+    }
+
+    private static void Varint(ReusableBuffer output, ulong value)
     {
         for (; value >= 0x80; value >>= 7)
         {
-            _bytes.Add((byte)(value | 0x80));
+            output.Add((byte)(value | 0x80));
         }
 
-        _bytes.Add((byte)value);
+        output.Add((byte)value);
     }
 }
 

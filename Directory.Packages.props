@@ -2,7 +2,7 @@
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <!-- The ShojiTty packages, one version for all of them. -->
-    <ShojiTtyVersion>0.24.0</ShojiTtyVersion>
+    <ShojiTtyVersion>0.25.0</ShojiTtyVersion>
   </PropertyGroup>
   <ItemGroup>
     <PackageVersion Include="BouncyCastle.Cryptography" Version="2.7.0" />
