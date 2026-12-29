@@ -1,27 +1,31 @@
 using System.Diagnostics;
-using System.Text;
+using ShojiTty.Terminal;
 using Wosh.Protocol;
 
 namespace Wosh;
-
-/// <summary>The screen at a moment: escape sequences that draw it over anything, and the client state it answers.</summary>
-public sealed record ScreenFrame(ScreenSize Size, string Contents, ulong EchoAck);
 
 /// <summary>
 /// The screens sent to the client. A diff always starts from the newest one
 /// the client is known to have, so a lost packet costs nothing but time.
 /// </summary>
-public sealed class ScreenStates
+internal sealed class ScreenStates
 {
     // Enough for the packets in flight; when a client is away the oldest
     // unanswered ones go.
     private const int MostKept = 32;
 
-    private sealed record Sent(ulong Number, ScreenFrame Frame);
+    // A state's screen, none before the first, and the client state it answers.
+    private readonly record struct Sent(ulong Number, ScreenSnapshot? Screen, ulong EchoAck);
 
-    private readonly List<Sent> _sent = [new(0, new ScreenFrame(default, string.Empty, 0))];
+    private readonly List<Sent> _sent = [new(0, null, 0)];
+    private readonly List<ScreenSnapshot> _snapshots = []; // every one made, used again when no state holds it
+    private readonly ScreenChanges _changes = new();
+    private readonly ReusableBuffer _diff = new();
 
-    public ScreenFrame LastSent => _sent[^1].Frame;
+    public ulong LastEchoAck => _sent[^1].EchoAck;
+
+    /// <summary>The newest screen sent, or null before the first.</summary>
+    public ScreenSnapshot? LastScreen => _sent[^1].Screen;
 
     public bool IsAnswered => _sent.Count == 1;
 
@@ -30,17 +34,36 @@ public sealed class ScreenStates
     /// <summary>The client has state <paramref name="number"/>.</summary>
     public void Acknowledge(ulong number)
     {
-        var index = _sent.FindIndex(sent => sent.Number == number);
-        if (index > 0)
+        for (var i = _sent.Count - 1; i > 0; i--)
         {
-            _sent.RemoveRange(0, index);
+            if (_sent[i].Number == number)
+            {
+                _sent.RemoveRange(0, i);
+                return;
+            }
         }
     }
 
-    /// <summary>Brings the client to <paramref name="frame"/>, as a new state.</summary>
-    public Instruction Next(ScreenFrame frame, ulong clientAck)
+    /// <summary>A snapshot no state holds, to fill with the next screen.</summary>
+    public ScreenSnapshot FreeSnapshot()
     {
-        _sent.Add(new Sent(_sent[^1].Number + 1, frame));
+        foreach (var snapshot in _snapshots)
+        {
+            if (!IsHeld(snapshot))
+            {
+                return snapshot;
+            }
+        }
+
+        var made = new ScreenSnapshot();
+        _snapshots.Add(made);
+        return made;
+    }
+
+    /// <summary>Brings the client to <paramref name="screen"/>, as a new state. The instruction is valid until the next.</summary>
+    public Instruction Next(ScreenSnapshot? screen, ulong echoAck, ulong clientAck)
+    {
+        _sent.Add(new Sent(_sent[^1].Number + 1, screen, echoAck));
         if (_sent.Count > MostKept)
         {
             _sent.RemoveAt(1);
@@ -50,36 +73,54 @@ public sealed class ScreenStates
     }
 
     /// <summary>The last state once more: its packet may be lost.</summary>
-    public Instruction Again(ulong clientAck) => To(_sent[^1].Number, _sent[^1].Frame, clientAck);
+    public Instruction Again(ulong clientAck) => To(_sent[^1], clientAck);
 
-    /// <summary>Ends the session, leaving the client with <paramref name="frame"/>.</summary>
-    public Instruction Last(ScreenFrame frame, ulong clientAck) => To(Instruction.Shutdown, frame, clientAck);
+    /// <summary>Ends the session, leaving the client with <paramref name="screen"/>.</summary>
+    public Instruction Last(ScreenSnapshot? screen, ulong echoAck, ulong clientAck) => To(new Sent(Instruction.Shutdown, screen, echoAck), clientAck);
 
-    private Instruction To(ulong number, ScreenFrame frame, ulong clientAck)
+    private bool IsHeld(ScreenSnapshot snapshot)
+    {
+        foreach (var sent in _sent)
+        {
+            if (ReferenceEquals(sent.Screen, snapshot))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private Instruction To(Sent state, ulong clientAck)
     {
         LastSentAt = Stopwatch.GetTimestamp();
         var known = _sent[0];
-        return new Instruction(known.Number, number, clientAck, known.Number, Diff(known.Frame, frame));
+        WriteDiff(known, state);
+        return new Instruction(known.Number, state.Number, clientAck, known.Number, _diff.Written);
     }
 
-    private static byte[] Diff(ScreenFrame from, ScreenFrame to)
+    private void WriteDiff(Sent from, Sent to)
     {
-        var diff = new TerminalDiff();
+        _diff.Clear();
         if (to.EchoAck != from.EchoAck)
         {
-            diff.EchoAck(to.EchoAck);
+            TerminalDiff.AddEchoAck(_diff, to.EchoAck);
         }
 
-        if (to.Size != from.Size)
+        if (to.Screen is not { } screen)
         {
-            diff.Resize(to.Size);
+            return;
         }
 
-        if (to.Size != from.Size || to.Contents != from.Contents)
+        if (screen.Rows != from.Screen?.Rows || screen.Columns != from.Screen.Columns)
         {
-            diff.Output(Encoding.UTF8.GetBytes(to.Contents));
+            TerminalDiff.AddResize(_diff, new ScreenSize(screen.Columns, screen.Rows));
         }
 
-        return diff.ToBytes();
+        var output = _changes.Between(from.Screen, screen).Span;
+        if (!output.IsEmpty)
+        {
+            TerminalDiff.AddOutput(_diff, output);
+        }
     }
 }

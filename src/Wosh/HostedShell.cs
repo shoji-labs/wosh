@@ -5,7 +5,7 @@ using Wosh.Protocol;
 namespace Wosh;
 
 /// <summary>The user's shell in a pseudo console, and the screen it draws (ShojiTty's).</summary>
-public sealed class HostedShell : IDisposable
+internal sealed class HostedShell : IDisposable
 {
     // mosh clients keep no scrollback of the server's, so none is kept here.
     private const int NoHistory = 0;
@@ -19,7 +19,6 @@ public sealed class HostedShell : IDisposable
 
     public HostedShell(IReadOnlyList<string> command, ScreenSize size)
     {
-        Size = size;
         _screen = new ScreenModel(size.Rows, size.Columns, NoHistory);
         _console = PseudoConsole.Start(new PtyStartInfo(command[0], [.. command.Skip(1)])
         {
@@ -32,14 +31,13 @@ public sealed class HostedShell : IDisposable
         _exit = _console.WaitForExitAsync();
     }
 
-    public ScreenSize Size { get; private set; }
 
     public bool HasExited => _exit.IsCompleted;
 
     /// <summary>Changes whenever the screen may have.</summary>
     public long Version => Interlocked.Read(ref _version);
 
-    public void Type(byte[] keys)
+    public void Type(ReadOnlySpan<byte> keys)
     {
         if (!HasExited)
         {
@@ -50,14 +48,13 @@ public sealed class HostedShell : IDisposable
 
     public void Resize(ScreenSize size)
     {
-        if (size == Size)
-        {
-            return;
-        }
-
         lock (_lock)
         {
-            Size = size;
+            if ((size.Rows, size.Columns) == (_screen.Rows, _screen.Columns))
+            {
+                return;
+            }
+
             _screen.Resize(size.Rows, size.Columns);
         }
 
@@ -65,11 +62,11 @@ public sealed class HostedShell : IDisposable
         Interlocked.Increment(ref _version);
     }
 
-    public string DrawScreen()
+    public void CopyTo(ScreenSnapshot snapshot)
     {
         lock (_lock)
         {
-            return ScreenDrawing.Of(_screen);
+            _screen.CopyTo(snapshot);
         }
     }
 

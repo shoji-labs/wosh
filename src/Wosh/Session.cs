@@ -1,10 +1,11 @@
 using System.Diagnostics;
+using ShojiTty.Terminal;
 using Wosh.Protocol;
 
 namespace Wosh;
 
 /// <summary>One client's session, from its first packet until the shell or the client ends it.</summary>
-public sealed class Session(ClientLink link, IReadOnlyList<string> command) : IDisposable
+internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : IDisposable, IUserEvents
 {
     private static readonly TimeSpan Tick = TimeSpan.FromMilliseconds(10);
 
@@ -42,7 +43,7 @@ public sealed class Session(ClientLink link, IReadOnlyList<string> command) : ID
     {
         while (true)
         {
-            for (var instruction = link.Receive(Tick); instruction is not null; instruction = link.Receive(TimeSpan.Zero))
+            for (var wait = Tick; link.Receive(wait, out var instruction); wait = TimeSpan.Zero)
             {
                 if (instruction.NewNumber == Instruction.Shutdown)
                 {
@@ -62,7 +63,7 @@ public sealed class Session(ClientLink link, IReadOnlyList<string> command) : ID
             }
 
             var unheard = Stopwatch.GetElapsedTime(link.LastHeard);
-            if (unheard > (link.Client is null ? FirstContactLimit : AbsenceLimit))
+            if (unheard > (!link.HasClient ? FirstContactLimit : AbsenceLimit))
             {
                 SessionLog.Write("no client");
                 return;
@@ -74,30 +75,27 @@ public sealed class Session(ClientLink link, IReadOnlyList<string> command) : ID
 
     public void Dispose() => _shell?.Dispose();
 
-    private void Accept(Instruction instruction)
+    void IUserEvents.Type(ReadOnlySpan<byte> keys) => _shell?.Type(keys);
+
+    void IUserEvents.Resize(ScreenSize size)
+    {
+        if (_shell is null)
+        {
+            // The first size the client tells is the one to start with.
+            _shell = new HostedShell(command, size);
+            SessionLog.Write($"started {command[0]} at {size}");
+        }
+        else
+        {
+            _shell.Resize(size);
+        }
+    }
+
+    private void Accept(in Instruction instruction)
     {
         _screens.Acknowledge(instruction.AckNumber);
-        var events = _user.Take(instruction);
         _ackOwedSince ??= Stopwatch.GetTimestamp();
-        foreach (var userEvent in events)
-        {
-            switch (userEvent)
-            {
-                case TerminalResized resized when _shell is null:
-                    // The first size the client tells is the one to start with.
-                    _shell = new HostedShell(command, resized.Size);
-                    SessionLog.Write($"started {command[0]} at {resized.Size}");
-                    break;
-                case TerminalResized resized:
-                    _shell.Resize(resized.Size);
-                    break;
-                case KeysTyped typed:
-                    _shell?.Type(typed.Keys);
-                    break;
-            }
-        }
-
-        if (events.Count > 0)
+        if (_user.Take(instruction, this))
         {
             _typed.Enqueue((instruction.NewNumber, Stopwatch.GetTimestamp()));
         }
@@ -105,7 +103,7 @@ public sealed class Session(ClientLink link, IReadOnlyList<string> command) : ID
 
     private void SendWhatIsDue(TimeSpan unheard)
     {
-        if (link.Client is null || _shell is null)
+        if (!link.HasClient || _shell is null)
         {
             return;
         }
@@ -117,11 +115,11 @@ public sealed class Session(ClientLink link, IReadOnlyList<string> command) : ID
 
         var sinceSent = Stopwatch.GetElapsedTime(_screens.LastSentAt);
         var isHere = unheard < PresumedAway;
-        var hasNews = _shell.Version != _drawnVersion || _echoAck != _screens.LastSent.EchoAck;
+        var hasNews = _shell.Version != _drawnVersion || _echoAck != _screens.LastEchoAck;
         var owesAck = _ackOwedSince is { } since && Stopwatch.GetElapsedTime(since) >= AckDelay;
         if ((isHere && (hasNews || owesAck) && sinceSent >= FrameInterval()) || sinceSent >= Heartbeat)
         {
-            link.Send(_screens.Next(CurrentFrame(), _user.Newest));
+            link.Send(_screens.Next(CurrentScreen(), _echoAck, _user.Newest));
             _ackOwedSince = null;
         }
         else if (isHere && !_screens.IsAnswered && sinceSent >= RetryInterval())
@@ -134,14 +132,19 @@ public sealed class Session(ClientLink link, IReadOnlyList<string> command) : ID
 
     private TimeSpan RetryInterval() => Clamp(link.RoundTrip * 2, ShortestRetry, TimeSpan.FromSeconds(1));
 
-    private ScreenFrame CurrentFrame()
+    private ScreenSnapshot CurrentScreen()
     {
-        // Read first: output that comes while drawing is then drawn again, not missed.
-        _drawnVersion = _shell!.Version;
-        var contents = _shell.DrawScreen();
-        return contents == _screens.LastSent.Contents
-            ? _screens.LastSent with { Size = _shell.Size, EchoAck = _echoAck }
-            : new ScreenFrame(_shell.Size, contents, _echoAck);
+        // Read first: output that comes while copying is then sent again, not missed.
+        var version = _shell!.Version;
+        if (version == _drawnVersion && _screens.LastScreen is { } last)
+        {
+            return last;
+        }
+
+        _drawnVersion = version;
+        var screen = _screens.FreeSnapshot();
+        _shell.CopyTo(screen);
+        return screen;
     }
 
     // The shell is gone: the client shows its last screen and leaves.
@@ -149,8 +152,8 @@ public sealed class Session(ClientLink link, IReadOnlyList<string> command) : ID
     {
         for (var attempt = 0; attempt < Farewells; attempt++)
         {
-            link.Send(_screens.Last(CurrentFrame(), _user.Newest));
-            if (link.Receive(FarewellInterval) is { } answer)
+            link.Send(_screens.Last(CurrentScreen(), _echoAck, _user.Newest));
+            if (link.Receive(FarewellInterval, out var answer))
             {
                 if (answer.AckNumber == Instruction.Shutdown)
                 {
@@ -168,7 +171,7 @@ public sealed class Session(ClientLink link, IReadOnlyList<string> command) : ID
         const int times = 3;
         for (var i = 0; i < times; i++)
         {
-            link.Send(_screens.Next(_screens.LastSent, Instruction.Shutdown));
+            link.Send(_screens.Next(_screens.LastScreen, _screens.LastEchoAck, Instruction.Shutdown));
             Thread.Sleep(ShortestInterval);
         }
     }

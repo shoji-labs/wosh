@@ -7,7 +7,7 @@ public readonly record struct ScreenSize(int Columns, int Rows);
 /// One step of synchronisation: <see cref="Diff"/> turns the receiver's state
 /// <see cref="OldNumber"/> into <see cref="NewNumber"/>.
 /// </summary>
-public sealed record Instruction(ulong OldNumber, ulong NewNumber, ulong AckNumber, ulong ThrowawayNumber, byte[] Diff)
+internal readonly ref struct Instruction(ulong oldNumber, ulong newNumber, ulong ackNumber, ulong throwawayNumber, ReadOnlySpan<byte> diff)
 {
     /// <summary>The state number that means "this side is ending the session".</summary>
     public const ulong Shutdown = ulong.MaxValue;
@@ -15,23 +15,31 @@ public sealed record Instruction(ulong OldNumber, ulong NewNumber, ulong AckNumb
     private const ulong ProtocolVersion = 2;
     private const int VersionField = 1, OldField = 2, NewField = 3, AckField = 4, ThrowawayField = 5, DiffField = 6;
 
-    public byte[] ToBytes()
+    public ulong OldNumber { get; } = oldNumber;
+
+    public ulong NewNumber { get; } = newNumber;
+
+    public ulong AckNumber { get; } = ackNumber;
+
+    public ulong ThrowawayNumber { get; } = throwawayNumber;
+
+    public ReadOnlySpan<byte> Diff { get; } = diff;
+
+    public void WriteTo(ReusableBuffer output)
     {
-        var writer = new ProtocolBufferWriter();
-        writer.Number(VersionField, ProtocolVersion);
-        writer.Number(OldField, OldNumber);
-        writer.Number(NewField, NewNumber);
-        writer.Number(AckField, AckNumber);
-        writer.Number(ThrowawayField, ThrowawayNumber);
-        writer.Bytes(DiffField, Diff);
-        return writer.ToArray();
+        ProtocolBufferWriter.Number(output, VersionField, ProtocolVersion);
+        ProtocolBufferWriter.Number(output, OldField, OldNumber);
+        ProtocolBufferWriter.Number(output, NewField, NewNumber);
+        ProtocolBufferWriter.Number(output, AckField, AckNumber);
+        ProtocolBufferWriter.Number(output, ThrowawayField, ThrowawayNumber);
+        ProtocolBufferWriter.Bytes(output, DiffField, Diff);
     }
 
-    /// <summary>The instruction, or null when it is malformed or of another protocol version.</summary>
-    public static Instruction? Parse(ReadOnlySpan<byte> bytes)
+    /// <summary>Whether <paramref name="bytes"/> are an instruction of this protocol version, which then points into them.</summary>
+    public static bool TryParse(ReadOnlySpan<byte> bytes, out Instruction instruction)
     {
         ulong version = 0, oldNumber = 0, newNumber = 0, ack = 0, throwaway = 0;
-        byte[] diff = [];
+        ReadOnlySpan<byte> diff = [];
         var reader = new ProtocolBufferReader(bytes);
         while (reader.Next())
         {
@@ -42,109 +50,116 @@ public sealed record Instruction(ulong OldNumber, ulong NewNumber, ulong AckNumb
                 case NewField: newNumber = reader.Number; break;
                 case AckField: ack = reader.Number; break;
                 case ThrowawayField: throwaway = reader.Number; break;
-                case DiffField: diff = reader.Bytes.ToArray(); break;
+                case DiffField: diff = reader.Bytes; break;
             }
         }
 
-        return reader.IsMalformed || version != ProtocolVersion ? null : new Instruction(oldNumber, newNumber, ack, throwaway, diff);
+        instruction = new Instruction(oldNumber, newNumber, ack, throwaway, diff);
+        return !reader.IsMalformed && version == ProtocolVersion;
     }
 }
-
-/// <summary>Something the user did.</summary>
-public abstract record UserEvent;
-
-/// <summary>Bytes typed.</summary>
-public sealed record KeysTyped(byte[] Keys) : UserEvent;
-
-/// <summary>The client's terminal has a new size.</summary>
-public sealed record TerminalResized(ScreenSize Size) : UserEvent;
 
 /// <summary>
 /// What the two sides' diffs hold: a list of items, each terminal bytes, a
 /// size, or (from the server) the client state its output answers. Keys and
 /// output have the same shape.
 /// </summary>
-public sealed class TerminalDiff
+internal static class TerminalDiff
 {
-    private const int ItemField = 1;
-    private const int BytesField = 2, ResizeField = 3, EchoAckField = 7;
-    private const int BytesValueField = 4, WidthField = 5, HeightField = 6, EchoAckValueField = 8;
+    public const int ItemField = 1;
+    public const int BytesField = 2, ResizeField = 3, EchoAckField = 7;
+    public const int BytesValueField = 4, WidthField = 5, HeightField = 6, EchoAckValueField = 8;
 
-    private readonly ProtocolBufferWriter _items = new();
-
-    public byte[] ToBytes() => _items.ToArray();
-
-    public void Output(ReadOnlySpan<byte> bytes)
+    public static void AddOutput(ReusableBuffer diff, ReadOnlySpan<byte> bytes)
     {
-        var value = new ProtocolBufferWriter();
-        value.Bytes(BytesValueField, bytes);
-        Add(BytesField, value);
+        Item(diff, BytesField, ProtocolBufferWriter.BytesSize(BytesValueField, bytes.Length));
+        ProtocolBufferWriter.Bytes(diff, BytesValueField, bytes);
     }
 
-    public void Resize(ScreenSize size)
+    public static void AddResize(ReusableBuffer diff, ScreenSize size)
     {
-        var value = new ProtocolBufferWriter();
-        value.Number(WidthField, (ulong)size.Columns);
-        value.Number(HeightField, (ulong)size.Rows);
-        Add(ResizeField, value);
+        var (width, height) = ((ulong)size.Columns, (ulong)size.Rows);
+        Item(diff, ResizeField, ProtocolBufferWriter.NumberSize(WidthField, width) + ProtocolBufferWriter.NumberSize(HeightField, height));
+        ProtocolBufferWriter.Number(diff, WidthField, width);
+        ProtocolBufferWriter.Number(diff, HeightField, height);
     }
 
-    public void EchoAck(ulong clientState)
+    public static void AddEchoAck(ReusableBuffer diff, ulong clientState)
     {
-        var value = new ProtocolBufferWriter();
-        value.Number(EchoAckValueField, clientState);
-        Add(EchoAckField, value);
+        Item(diff, EchoAckField, ProtocolBufferWriter.NumberSize(EchoAckValueField, clientState));
+        ProtocolBufferWriter.Number(diff, EchoAckValueField, clientState);
     }
 
-    /// <summary>The events of a client's diff in order, or null when it is malformed.</summary>
-    public static List<UserEvent>? ParseUserEvents(ReadOnlySpan<byte> diff)
+    private static void Item(ReusableBuffer diff, int field, int length)
     {
-        var events = new List<UserEvent>();
-        var items = new ProtocolBufferReader(diff);
-        while (items.Next())
+        ProtocolBufferWriter.Header(diff, ItemField, ProtocolBufferWriter.BytesSize(field, length));
+        ProtocolBufferWriter.Header(diff, field, length);
+    }
+}
+
+/// <summary>Reads what the user did from a client's diff, in order: bytes typed, or a new terminal size.</summary>
+internal ref struct UserEventReader(ReadOnlySpan<byte> diff)
+{
+    private ProtocolBufferReader _items = new(diff);
+    private ProtocolBufferReader _item;
+
+    public bool IsMalformed { get; private set; }
+
+    /// <summary>The new size, or null when the event is <see cref="Keys"/>.</summary>
+    public ScreenSize? Size { get; private set; }
+
+    public ReadOnlySpan<byte> Keys { get; private set; }
+
+    /// <summary>Whether every event of <paramref name="diff"/> can be read.</summary>
+    public static bool CanRead(ReadOnlySpan<byte> diff)
+    {
+        var reader = new UserEventReader(diff);
+        while (reader.Next())
         {
-            var item = new ProtocolBufferReader(items.Bytes);
-            while (item.Next())
-            {
-                UserEvent? userEvent = item.Field switch
-                {
-                    BytesField => ParseKeys(item.Bytes),
-                    ResizeField => ParseResize(item.Bytes),
-                    _ => null,
-                };
-                if (userEvent is null)
-                {
-                    return null;
-                }
-
-                events.Add(userEvent);
-            }
-
-            if (item.IsMalformed)
-            {
-                return null;
-            }
         }
 
-        return items.IsMalformed ? null : events;
+        return !reader.IsMalformed;
     }
 
-    private static KeysTyped? ParseKeys(ReadOnlySpan<byte> body)
+    public bool Next()
     {
-        byte[] keys = [];
+        while (!IsMalformed && !_item.Next())
+        {
+            if (_item.IsMalformed || !_items.Next())
+            {
+                IsMalformed = _item.IsMalformed || _items.IsMalformed;
+                return false;
+            }
+
+            _item = new ProtocolBufferReader(_items.Bytes);
+        }
+
+        IsMalformed = IsMalformed || !(_item.Field switch
+        {
+            TerminalDiff.BytesField => ReadKeys(_item.Bytes),
+            TerminalDiff.ResizeField => ReadSize(_item.Bytes),
+            _ => false,
+        });
+        return !IsMalformed;
+    }
+
+    private bool ReadKeys(ReadOnlySpan<byte> body)
+    {
+        Size = null;
+        Keys = default;
         var reader = new ProtocolBufferReader(body);
         while (reader.Next())
         {
-            if (reader.Field == BytesValueField)
+            if (reader.Field == TerminalDiff.BytesValueField)
             {
-                keys = reader.Bytes.ToArray();
+                Keys = reader.Bytes;
             }
         }
 
-        return reader.IsMalformed ? null : new KeysTyped(keys);
+        return !reader.IsMalformed;
     }
 
-    private static TerminalResized? ParseResize(ReadOnlySpan<byte> body)
+    private bool ReadSize(ReadOnlySpan<byte> body)
     {
         ulong width = 0, height = 0;
         var reader = new ProtocolBufferReader(body);
@@ -152,23 +167,15 @@ public sealed class TerminalDiff
         {
             switch (reader.Field)
             {
-                case WidthField: width = reader.Number; break;
-                case HeightField: height = reader.Number; break;
+                case TerminalDiff.WidthField: width = reader.Number; break;
+                case TerminalDiff.HeightField: height = reader.Number; break;
             }
         }
 
-        return reader.IsMalformed || !IsUsable(width) || !IsUsable(height)
-            ? null
-            : new TerminalResized(new ScreenSize((int)width, (int)height));
+        Size = new ScreenSize((int)width, (int)height);
+        return !reader.IsMalformed && IsUsable(width) && IsUsable(height);
     }
 
     // Far beyond any real terminal; it bounds the screen a packet can ask for.
     private static bool IsUsable(ulong cells) => cells is >= 1 and <= 1000;
-
-    private void Add(int field, ProtocolBufferWriter value)
-    {
-        var item = new ProtocolBufferWriter();
-        item.Bytes(field, value.ToArray());
-        _items.Bytes(ItemField, item.ToArray());
-    }
 }
