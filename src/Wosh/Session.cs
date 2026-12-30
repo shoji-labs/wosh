@@ -7,7 +7,8 @@ namespace Wosh;
 /// <summary>One client's session, from its first packet until the shell or the client ends it.</summary>
 internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : IDisposable, IUserEvents
 {
-    private static readonly TimeSpan Tick = TimeSpan.FromMilliseconds(10);
+    // The longest the session sleeps with nothing due.
+    private static readonly TimeSpan LongestSleep = TimeSpan.FromSeconds(1);
 
     // A client that never connects: its SSH login failed or it gave up.
     private static readonly TimeSpan FirstContactLimit = TimeSpan.FromSeconds(60);
@@ -23,6 +24,9 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
     private static readonly TimeSpan ShortestInterval = TimeSpan.FromMilliseconds(20);
     private static readonly TimeSpan LongestInterval = TimeSpan.FromMilliseconds(250);
 
+    // Output often comes in pieces: the first waits this long for the rest.
+    private static readonly TimeSpan SettleTime = TimeSpan.FromMilliseconds(2);
+
     // Input waits this long for the shell's output to carry its acknowledgement.
     private static readonly TimeSpan AckDelay = TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan ShortestRetry = TimeSpan.FromMilliseconds(100);
@@ -37,13 +41,14 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
     private HostedShell? _shell;
     private long _drawnVersion = -1;
     private ulong _echoAck;
+    private long? _newsSince;
     private long? _ackOwedSince;
 
     public void Run()
     {
         while (true)
         {
-            for (var wait = Tick; link.Receive(wait, out var instruction); wait = TimeSpan.Zero)
+            for (var wait = TimeUntilDue(); link.Receive(wait, out var instruction); wait = TimeSpan.Zero)
             {
                 if (instruction.NewNumber == Instruction.Shutdown)
                 {
@@ -82,7 +87,7 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
         if (_shell is null)
         {
             // The first size the client tells is the one to start with.
-            _shell = new HostedShell(command, size);
+            _shell = new HostedShell(command, size, link.Wake);
             SessionLog.Write($"started {command[0]} at {size}");
         }
         else
@@ -94,7 +99,12 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
     private void Accept(in Instruction instruction)
     {
         _screens.Acknowledge(instruction.AckNumber);
-        _ackOwedSince ??= Stopwatch.GetTimestamp();
+        if (!instruction.Diff.IsEmpty)
+        {
+            // An empty one only acknowledges: to answer it would never end.
+            _ackOwedSince ??= Stopwatch.GetTimestamp();
+        }
+
         if (_user.Take(instruction, this))
         {
             _typed.Enqueue((instruction.NewNumber, Stopwatch.GetTimestamp()));
@@ -108,25 +118,63 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
             return;
         }
 
-        while (_typed.TryPeek(out var typed) && Stopwatch.GetElapsedTime(typed.At) >= AckDelay)
+        while (_typed.TryPeek(out var typed) && Remaining(AckDelay, typed.At) <= TimeSpan.Zero)
         {
             _echoAck = _typed.Dequeue().State;
         }
 
-        var sinceSent = Stopwatch.GetElapsedTime(_screens.LastSentAt);
-        var isHere = unheard < PresumedAway;
-        var hasNews = _shell.Version != _drawnVersion || _echoAck != _screens.LastEchoAck;
-        var owesAck = _ackOwedSince is { } since && Stopwatch.GetElapsedTime(since) >= AckDelay;
-        if ((isHere && (hasNews || owesAck) && sinceSent >= FrameInterval()) || sinceSent >= Heartbeat)
+        if (_shell.Version != _drawnVersion)
         {
-            link.Send(_screens.Next(CurrentScreen(), _echoAck, _user.Newest));
-            _ackOwedSince = null;
+            _newsSince ??= Stopwatch.GetTimestamp();
         }
-        else if (isHere && !_screens.IsAnswered && sinceSent >= RetryInterval())
+
+        var isHere = unheard < PresumedAway;
+        if (TimeUntilUpdate(isHere) <= TimeSpan.Zero)
+        {
+            link.Send(_screens.Next(CurrentScreen(), _echoAck, _user.Newest, RetryInterval()));
+            (_newsSince, _ackOwedSince) = (null, null);
+        }
+        else if (TimeUntilRetry(isHere) <= TimeSpan.Zero)
         {
             link.Send(_screens.Again(_user.Newest));
         }
     }
+
+    // How long nothing needs doing unless a packet or output comes.
+    private TimeSpan TimeUntilDue()
+    {
+        if (!link.HasClient || _shell is null)
+        {
+            return LongestSleep;
+        }
+
+        var isHere = Stopwatch.GetElapsedTime(link.LastHeard) < PresumedAway;
+        var due = Shorter(TimeUntilUpdate(isHere), TimeUntilRetry(isHere));
+        if (_typed.TryPeek(out var typed))
+        {
+            due = Shorter(due, Remaining(AckDelay, typed.At));
+        }
+
+        return Clamp(due, TimeSpan.Zero, LongestSleep);
+    }
+
+    private TimeSpan TimeUntilUpdate(bool isHere)
+    {
+        var heartbeat = Remaining(Heartbeat, _screens.LastSentAt);
+        if (!isHere)
+        {
+            return heartbeat;
+        }
+
+        var news = _echoAck != _screens.LastEchoAck ? TimeSpan.Zero
+            : _newsSince is { } since ? Remaining(SettleTime, since)
+            : TimeSpan.MaxValue;
+        var acknowledgement = _ackOwedSince is { } owed ? Remaining(AckDelay, owed) : TimeSpan.MaxValue;
+        return Shorter(heartbeat, Longer(Shorter(news, acknowledgement), Remaining(FrameInterval(), _screens.LastSentAt)));
+    }
+
+    private TimeSpan TimeUntilRetry(bool isHere) =>
+        isHere && _screens.AwaitsAnswer ? Remaining(RetryInterval(), _screens.LastSentAt) : TimeSpan.MaxValue;
 
     private TimeSpan FrameInterval() => Clamp(link.RoundTrip / 2, ShortestInterval, LongestInterval);
 
@@ -171,10 +219,16 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
         const int times = 3;
         for (var i = 0; i < times; i++)
         {
-            link.Send(_screens.Next(_screens.LastScreen, _screens.LastEchoAck, Instruction.Shutdown));
+            link.Send(_screens.Next(_screens.LastScreen, _screens.LastEchoAck, Instruction.Shutdown, TimeSpan.Zero));
             Thread.Sleep(ShortestInterval);
         }
     }
+
+    private static TimeSpan Remaining(TimeSpan interval, long since) => interval - Stopwatch.GetElapsedTime(since);
+
+    private static TimeSpan Shorter(TimeSpan a, TimeSpan b) => a < b ? a : b;
+
+    private static TimeSpan Longer(TimeSpan a, TimeSpan b) => a > b ? a : b;
 
     private static TimeSpan Clamp(TimeSpan value, TimeSpan least, TimeSpan most) =>
         value < least ? least : value > most ? most : value;

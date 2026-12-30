@@ -33,6 +33,11 @@ internal sealed class ClientLink : IDisposable
     private ulong _nextExpected;
     private ulong _nextInstructionId;
     private (ushort Timestamp, long At)? _toReply;
+    private bool _hasRoundTrip;
+
+    private readonly SocketAddress _self;
+    private readonly Windows.ShortWait? _shortWait;
+    private int _isWoken;
 
     private ClientLink(Socket socket, PacketSeal seal)
     {
@@ -40,6 +45,8 @@ internal sealed class ClientLink : IDisposable
         _seal = seal;
         _sender = new SocketAddress(socket.AddressFamily);
         _client = new SocketAddress(socket.AddressFamily);
+        _self = OwnAddress((IPEndPoint)socket.LocalEndPoint!).Serialize();
+        _shortWait = OperatingSystem.IsWindows() ? new Windows.ShortWait(Wake) : null;
     }
 
     public int Port => ((IPEndPoint)_socket.LocalEndPoint!).Port;
@@ -50,7 +57,7 @@ internal sealed class ClientLink : IDisposable
     /// <summary>When the client was last heard (<see cref="Stopwatch.GetTimestamp"/>).</summary>
     public long LastHeard { get; private set; } = Stopwatch.GetTimestamp();
 
-    /// <summary>The smoothed round trip; the starting value is a slow mobile path's.</summary>
+    /// <summary>The smoothed round trip; until it is measured, a slow mobile path's.</summary>
     public TimeSpan RoundTrip { get; private set; } = TimeSpan.FromMilliseconds(250);
 
     /// <summary>A link on the first free port of the range, or null when all are taken.</summary>
@@ -83,6 +90,11 @@ internal sealed class ClientLink : IDisposable
     /// <summary>The next whole instruction from the client, waiting at most <paramref name="wait"/>; false when there is none. It is valid until the next call.</summary>
     public bool Receive(TimeSpan wait, out Instruction instruction)
     {
+        if (OperatingSystem.IsWindows() && wait > TimeSpan.Zero && wait <= Windows.ShortWait.Longest)
+        {
+            _shortWait?.Start(wait);
+        }
+
         while (_socket.Poll(wait, SelectMode.SelectRead))
         {
             var length = _socket.ReceiveFrom(_buffer, SocketFlags.None, _sender);
@@ -98,8 +110,27 @@ internal sealed class ClientLink : IDisposable
             wait = TimeSpan.Zero;
         }
 
+        Volatile.Write(ref _isWoken, 0);
         instruction = default;
         return false;
+    }
+
+    /// <summary>Ends a wait in <see cref="Receive"/>, or the next one, early. For any thread.</summary>
+    public void Wake()
+    {
+        if (Interlocked.Exchange(ref _isWoken, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _socket.SendTo([], SocketFlags.None, _self); // too short for a client's packet: it only wakes
+        }
+        catch (Exception error) when (error is SocketException or ObjectDisposedException)
+        {
+            // Closing, or the network is changing: the wait ends by itself.
+        }
     }
 
     public void Send(in Instruction instruction)
@@ -154,7 +185,9 @@ internal sealed class ClientLink : IDisposable
             var sample = TimeSpan.FromMilliseconds((ushort)(Now() - packet.TimestampReply));
             if (sample < LongestRoundTrip)
             {
-                RoundTrip = (RoundTrip * 7 + sample) / 8; // TCP's smoothing (RFC 6298)
+                // TCP's smoothing (RFC 6298), which starts from the first sample.
+                RoundTrip = _hasRoundTrip ? (RoundTrip * 7 + sample) / 8 : sample;
+                _hasRoundTrip = true;
             }
         }
     }
@@ -172,6 +205,11 @@ internal sealed class ClientLink : IDisposable
         var held = Stopwatch.GetElapsedTime(reply.At);
         return held > OldestUsefulReply ? NoTimestamp : (ushort)(reply.Timestamp + (int)held.TotalMilliseconds);
     }
+
+    private static IPEndPoint OwnAddress(IPEndPoint bound) =>
+        bound.Address.Equals(IPAddress.Any) ? new IPEndPoint(IPAddress.Loopback, bound.Port)
+        : bound.Address.Equals(IPAddress.IPv6Any) ? new IPEndPoint(IPAddress.IPv6Loopback, bound.Port)
+        : bound;
 
     private static ushort Now()
     {
