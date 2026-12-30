@@ -32,8 +32,7 @@ same mosh client and a 120x40 screen. Medians of three runs; lower is better.
 | | mosh | wosh |
 |---|---:|---:|
 | A typed letter appears | 12.1 ms | **4.3 ms** |
-| The same, 100 ms round trip | 127 ms | **118 ms** |
-| The same, 10% of packets lost too: slowest 5% | **364 ms** | 413 ms |
+| The same, 100 ms round trip | 127 ms | **114 ms** |
 | 200,000 lines of output, until the last is shown | 404 ms | **135 ms** |
 | Bytes sent for a typed letter | 161 | **133** |
 | Bytes sent for a line that scrolls in | 242 | **178** |
@@ -41,6 +40,21 @@ same mosh client and a 120x40 screen. Medians of three runs; lower is better.
 | Server CPU for a typed letter | **0.38 ms** | 0.64 ms |
 | Server CPU for 200,000 lines | 333 ms | **84 ms** |
 | Server memory | 7.0 MB | **4.0 MB** |
+
+On a bad network, the time until a typed letter appears (1,100 letters each,
+over the same simulated conditions):
+
+| | | mosh | wosh |
+|---|---|---:|---:|
+| 10% of packets lost at random | average | 162 ms | **141 ms** |
+| | slowest 5% | 295 ms | **290 ms** |
+| Weak LTE: losses in bursts, changing delay | average | 195 ms | **171 ms** |
+| | slowest 5% | 430 ms | **351 ms** |
+| Very bad LTE: also 1.2 s without signal every 8 s | average | 556 ms | **470 ms** |
+| | slowest 5% | 1,514 ms | **1,387 ms** |
+
+While packets are being lost, wosh sends small updates twice: 270 to 320 bytes a
+letter, where mosh sends 120 to 170.
 
 The client's own guess of what a key will show was off, so these are the
 server's times. mosh does not run on Windows, so wosh's macOS build was compared.
