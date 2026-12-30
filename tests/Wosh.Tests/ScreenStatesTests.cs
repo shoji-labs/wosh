@@ -42,6 +42,21 @@ public class ScreenStatesTests
         Assert.True(states.AwaitsAnswer);
     }
 
+    [Fact]
+    public void A_copy_is_from_what_the_client_has_and_delays_nothing()
+    {
+        var states = new ScreenStates();
+        states.Next(Screen("a"), NoKeys, NoKeys, Patient);
+        states.Next(Screen("ab"), NoKeys, NoKeys, Patient);
+        var sentAt = states.LastSentAt;
+
+        Assert.True(states.IsScreenInDoubt);
+        Assert.Equal((Start, Second), Numbers(states.Copy(NoKeys)));
+        Assert.Equal(sentAt, states.LastSentAt);
+        states.Acknowledge(Second);
+        Assert.False(states.IsScreenInDoubt);
+    }
+
     private static (ulong Old, ulong New) Numbers(Wosh.Protocol.Instruction instruction) => (instruction.OldNumber, instruction.NewNumber);
 
     private static ScreenSnapshot Screen(string text)

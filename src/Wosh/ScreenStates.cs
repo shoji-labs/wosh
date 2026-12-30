@@ -15,6 +15,9 @@ internal sealed class ScreenStates
     // unanswered ones go.
     private const int MostKept = 32;
 
+    // Bytes, before compression: a few words typed or a line of output, a fraction of a packet.
+    private const int SmallDiff = 400;
+
     // A state's screen, none before the first, and the client state it answers.
     private readonly record struct Sent(ulong Number, ScreenSnapshot? Screen, ulong EchoAck, long At);
 
@@ -80,8 +83,23 @@ internal sealed class ScreenStates
         return To(from, _sent[^1], clientAck);
     }
 
+    /// <summary>Whether what was last sent is so little that sending more of it burdens no path.</summary>
+    public bool IsLastSmall => _diff.Length <= SmallDiff;
+
+    /// <summary>Whether the client may still lack the last screen.</summary>
+    public bool IsScreenInDoubt => !ReferenceEquals(_sent[^1].Screen, _sent[0].Screen);
+
     /// <summary>The last state once more, from what the client is known to have: a packet may be lost.</summary>
     public Instruction Again(ulong clientAck) => To(_sent[0], _sent[^1], clientAck);
+
+    /// <summary>As <see cref="Again"/>, but what is due after the last sending stays due when it was.</summary>
+    public Instruction Copy(ulong clientAck)
+    {
+        var sentAt = LastSentAt;
+        var copy = Again(clientAck);
+        LastSentAt = sentAt;
+        return copy;
+    }
 
     /// <summary>Ends the session, leaving the client with <paramref name="screen"/>.</summary>
     public Instruction Last(ScreenSnapshot? screen, ulong echoAck, ulong clientAck) => To(_sent[0], new Sent(Instruction.Shutdown, screen, echoAck, 0), clientAck);

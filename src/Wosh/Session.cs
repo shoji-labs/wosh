@@ -27,6 +27,13 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
     // Output often comes in pieces: the first waits this long for the rest.
     private static readonly TimeSpan SettleTime = TimeSpan.FromMilliseconds(2);
 
+    // The answer to a key follows the last frame sooner than other output.
+    private static readonly TimeSpan AnswerTime = TimeSpan.FromMilliseconds(500);
+
+    // On a path that loses packets a second copy goes this long after the
+    // first: losses come in bursts.
+    private static readonly TimeSpan CopyDelay = TimeSpan.FromMilliseconds(15);
+
     // Input waits this long for the shell's output to carry its acknowledgement.
     private static readonly TimeSpan AckDelay = TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan ShortestRetry = TimeSpan.FromMilliseconds(100);
@@ -41,6 +48,8 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
     private HostedShell? _shell;
     private long _drawnVersion = -1;
     private ulong _echoAck;
+    private long _typedAt;
+    private long? _copyOwedSince;
     private long? _newsSince;
     private long? _ackOwedSince;
 
@@ -107,7 +116,8 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
 
         if (_user.Take(instruction, this))
         {
-            _typed.Enqueue((instruction.NewNumber, Stopwatch.GetTimestamp()));
+            _typedAt = Stopwatch.GetTimestamp();
+            _typed.Enqueue((instruction.NewNumber, _typedAt));
         }
     }
 
@@ -131,8 +141,17 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
         var isHere = unheard < PresumedAway;
         if (TimeUntilUpdate(isHere) <= TimeSpan.Zero)
         {
-            link.Send(_screens.Next(CurrentScreen(), _echoAck, _user.Newest, RetryInterval()));
+            link.Send(_screens.Next(CurrentScreen(), _echoAck, _user.Newest, Patience()));
             (_newsSince, _ackOwedSince) = (null, null);
+            _copyOwedSince = link.LosesPackets && _screens.IsLastSmall ? Stopwatch.GetTimestamp() : null;
+        }
+        else if (TimeUntilCopy() <= TimeSpan.Zero)
+        {
+            _copyOwedSince = null;
+            if (_screens.IsScreenInDoubt)
+            {
+                link.Send(_screens.Copy(_user.Newest));
+            }
         }
         else if (TimeUntilRetry(isHere) <= TimeSpan.Zero)
         {
@@ -149,7 +168,7 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
         }
 
         var isHere = Stopwatch.GetElapsedTime(link.LastHeard) < PresumedAway;
-        var due = Shorter(TimeUntilUpdate(isHere), TimeUntilRetry(isHere));
+        var due = Shorter(TimeUntilCopy(), Shorter(TimeUntilUpdate(isHere), TimeUntilRetry(isHere)));
         if (_typed.TryPeek(out var typed))
         {
             due = Shorter(due, Remaining(AckDelay, typed.At));
@@ -176,7 +195,16 @@ internal sealed class Session(ClientLink link, IReadOnlyList<string> command) : 
     private TimeSpan TimeUntilRetry(bool isHere) =>
         isHere && _screens.AwaitsAnswer ? Remaining(RetryInterval(), _screens.LastSentAt) : TimeSpan.MaxValue;
 
-    private TimeSpan FrameInterval() => Clamp(link.RoundTrip / 2, ShortestInterval, LongestInterval);
+    private TimeSpan TimeUntilCopy() => _copyOwedSince is { } since ? Remaining(CopyDelay, since) : TimeSpan.MaxValue;
+
+    private TimeSpan FrameInterval() =>
+        Stopwatch.GetElapsedTime(_typedAt) < AnswerTime && _screens.IsLastSmall
+            ? ShortestInterval
+            : Clamp(link.RoundTrip / 2, ShortestInterval, LongestInterval);
+
+    // How long a screen sent is taken to have arrived. Where packets get lost,
+    // not at all: each one then makes up for those lost before it.
+    private TimeSpan Patience() => link.LosesPackets ? TimeSpan.Zero : RetryInterval();
 
     private TimeSpan RetryInterval() => Clamp(link.RoundTrip * 2, ShortestRetry, TimeSpan.FromSeconds(1));
 

@@ -23,6 +23,9 @@ internal sealed class ClientLink : IDisposable
     private static readonly TimeSpan OldestUsefulReply = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan LongestRoundTrip = TimeSpan.FromSeconds(5);
 
+    // A weak signal comes and goes; it stays weak for longer than one loss.
+    private static readonly TimeSpan LossMemory = TimeSpan.FromSeconds(30);
+
     private readonly Socket _socket;
     private readonly PacketSeal _seal;
     private readonly FragmentAssembly _assembly = new();
@@ -34,6 +37,7 @@ internal sealed class ClientLink : IDisposable
     private ulong _nextInstructionId;
     private (ushort Timestamp, long At)? _toReply;
     private bool _hasRoundTrip;
+    private long? _lastLoss;
 
     private readonly SocketAddress _self;
     private readonly Windows.ShortWait? _shortWait;
@@ -59,6 +63,9 @@ internal sealed class ClientLink : IDisposable
 
     /// <summary>The smoothed round trip; until it is measured, a slow mobile path's.</summary>
     public TimeSpan RoundTrip { get; private set; } = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>Whether packets of the client's went missing lately; those to it are then likely to as well.</summary>
+    public bool LosesPackets => _lastLoss is { } at && Stopwatch.GetElapsedTime(at) < LossMemory;
 
     /// <summary>A link on the first free port of the range, or null when all are taken.</summary>
     public static ClientLink? Open(IPAddress address, int firstPort, int lastPort, byte[] key)
@@ -166,8 +173,13 @@ internal sealed class ClientLink : IDisposable
             return;
         }
 
-        _nextExpected = packet.Sequence + 1;
         LastHeard = Stopwatch.GetTimestamp();
+        if (HasClient && packet.Sequence > _nextExpected)
+        {
+            _lastLoss = LastHeard; // the client numbers its packets one after another
+        }
+
+        _nextExpected = packet.Sequence + 1;
         if (!HasClient || !_sender.Equals(_client))
         {
             // Swapped: the old address is written over by the next packet.
