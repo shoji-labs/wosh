@@ -15,10 +15,13 @@ internal sealed class HostedShell : IDisposable
     private readonly ScreenModel _screen;
     private readonly Task _reading;
     private readonly Task<int> _exit;
+    private readonly Action _changed;
     private long _version;
 
-    public HostedShell(IReadOnlyList<string> command, ScreenSize size)
+    /// <param name="changed">Called, on any thread, when the shell wrote something or ended.</param>
+    public HostedShell(IReadOnlyList<string> command, ScreenSize size, Action changed)
     {
+        _changed = changed;
         _screen = new ScreenModel(size.Rows, size.Columns, NoHistory);
         _console = PseudoConsole.Start(new PtyStartInfo(command[0], [.. command.Skip(1)])
         {
@@ -29,6 +32,7 @@ internal sealed class HostedShell : IDisposable
         });
         _reading = Task.Factory.StartNew(ReadOutput, TaskCreationOptions.LongRunning);
         _exit = _console.WaitForExitAsync();
+        _exit.ContinueWith(OnExit, TaskScheduler.Default);
     }
 
 
@@ -83,6 +87,8 @@ internal sealed class HostedShell : IDisposable
         return changes;
     }
 
+    private void OnExit(Task<int> exit) => _changed();
+
     private void ReadOutput()
     {
         var buffer = new byte[16 * 1024];
@@ -95,6 +101,7 @@ internal sealed class HostedShell : IDisposable
             }
 
             Interlocked.Increment(ref _version);
+            _changed();
         }
     }
 }

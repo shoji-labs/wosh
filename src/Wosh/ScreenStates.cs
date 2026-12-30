@@ -5,8 +5,9 @@ using Wosh.Protocol;
 namespace Wosh;
 
 /// <summary>
-/// The screens sent to the client. A diff always starts from the newest one
-/// the client is known to have, so a lost packet costs nothing but time.
+/// The screens sent to the client. A new one is sent as the difference from
+/// the last, taken to have arrived until its answer is late; then from the
+/// newest one the client is known to have, so a lost packet costs only time.
 /// </summary>
 internal sealed class ScreenStates
 {
@@ -15,9 +16,9 @@ internal sealed class ScreenStates
     private const int MostKept = 32;
 
     // A state's screen, none before the first, and the client state it answers.
-    private readonly record struct Sent(ulong Number, ScreenSnapshot? Screen, ulong EchoAck);
+    private readonly record struct Sent(ulong Number, ScreenSnapshot? Screen, ulong EchoAck, long At);
 
-    private readonly List<Sent> _sent = [new(0, null, 0)];
+    private readonly List<Sent> _sent = [new(0, null, 0, 0)];
     private readonly List<ScreenSnapshot> _snapshots = []; // every one made, used again when no state holds it
     private readonly ScreenChanges _changes = new();
     private readonly ReusableBuffer _diff = new();
@@ -27,7 +28,8 @@ internal sealed class ScreenStates
     /// <summary>The newest screen sent, or null before the first.</summary>
     public ScreenSnapshot? LastScreen => _sent[^1].Screen;
 
-    public bool IsAnswered => _sent.Count == 1;
+    /// <summary>Whether the client may still lack something of the last state. One that only acknowledges needs no answer.</summary>
+    public bool AwaitsAnswer => !ReferenceEquals(_sent[^1].Screen, _sent[0].Screen) || _sent[^1].EchoAck != _sent[0].EchoAck;
 
     public long LastSentAt { get; private set; }
 
@@ -60,23 +62,29 @@ internal sealed class ScreenStates
         return made;
     }
 
-    /// <summary>Brings the client to <paramref name="screen"/>, as a new state. The instruction is valid until the next.</summary>
-    public Instruction Next(ScreenSnapshot? screen, ulong echoAck, ulong clientAck)
+    /// <summary>
+    /// Brings the client to <paramref name="screen"/>, as a new state. An
+    /// answer is late after <paramref name="patience"/>. The instruction is
+    /// valid until the next.
+    /// </summary>
+    public Instruction Next(ScreenSnapshot? screen, ulong echoAck, ulong clientAck, TimeSpan patience)
     {
-        _sent.Add(new Sent(_sent[^1].Number + 1, screen, echoAck));
+        var isLate = _sent.Count > 1 && Stopwatch.GetElapsedTime(_sent[1].At) >= patience;
+        var from = isLate ? _sent[0] : _sent[^1];
+        _sent.Add(new Sent(_sent[^1].Number + 1, screen, echoAck, Stopwatch.GetTimestamp()));
         if (_sent.Count > MostKept)
         {
             _sent.RemoveAt(1);
         }
 
-        return Again(clientAck);
+        return To(from, _sent[^1], clientAck);
     }
 
-    /// <summary>The last state once more: its packet may be lost.</summary>
-    public Instruction Again(ulong clientAck) => To(_sent[^1], clientAck);
+    /// <summary>The last state once more, from what the client is known to have: a packet may be lost.</summary>
+    public Instruction Again(ulong clientAck) => To(_sent[0], _sent[^1], clientAck);
 
     /// <summary>Ends the session, leaving the client with <paramref name="screen"/>.</summary>
-    public Instruction Last(ScreenSnapshot? screen, ulong echoAck, ulong clientAck) => To(new Sent(Instruction.Shutdown, screen, echoAck), clientAck);
+    public Instruction Last(ScreenSnapshot? screen, ulong echoAck, ulong clientAck) => To(_sent[0], new Sent(Instruction.Shutdown, screen, echoAck, 0), clientAck);
 
     private bool IsHeld(ScreenSnapshot snapshot)
     {
@@ -91,12 +99,11 @@ internal sealed class ScreenStates
         return false;
     }
 
-    private Instruction To(Sent state, ulong clientAck)
+    private Instruction To(Sent from, Sent state, ulong clientAck)
     {
         LastSentAt = Stopwatch.GetTimestamp();
-        var known = _sent[0];
-        WriteDiff(known, state);
-        return new Instruction(known.Number, state.Number, clientAck, known.Number, _diff.Written);
+        WriteDiff(from, state);
+        return new Instruction(from.Number, state.Number, clientAck, _sent[0].Number, _diff.Written);
     }
 
     private void WriteDiff(Sent from, Sent to)

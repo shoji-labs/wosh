@@ -112,7 +112,7 @@ public class ExchangeTests
             _user.Take(instruction, this);
             var screen = _screens.FreeSnapshot();
             _shell.CopyTo(screen);
-            _link.Send(_screens.Next(screen, _user.Newest, _user.Newest));
+            _link.Send(_screens.Next(screen, _user.Newest, _user.Newest, Patience));
         }
 
         private void SendFromClient(byte key)
